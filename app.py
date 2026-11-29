@@ -63,13 +63,14 @@ def render_source_cards(chunks):
         st.caption("No source passages were retrieved.")
         return
     for number, item in enumerate(chunks, 1):
-        filing = str(item.get("filing_stem", ""))
-        page = escape(str(item.get("page_num", "?")))
-        printed = escape(str(item.get("printed_label", "")))
-        section = escape(str(item.get("toc_section", "")))
+        # Field names from the src.qa source contract (see src/qa/answer.py to_source).
+        filing = str(item.get("filing") or "")
+        page = escape(str(item.get("page") or "?"))
+        printed = escape(str(item.get("page_label") or ""))
+        section = escape(str(item.get("section") or ""))
         issuer = escape(str(item.get("company") or "Issuer"))
         deal = escape(str(item.get("deal_name") or filing.replace("_", " ")))
-        excerpt = escape(str(item.get("embed_text", ""))[:360])
+        excerpt = escape(str(item.get("text") or "")[:360])
         page_label = f"Printed page {printed} · physical page {page}" if printed else f"Physical page {page}"
         original_url = filing_urls.get(filing, "")
         source_link = (
@@ -503,15 +504,14 @@ elif page == "AI Assistant":
                     </div>
                     """, unsafe_allow_html=True)
                     try:
-                        from openai import OpenAI
-                        from answer_questions import answer_question
-                        from search_embeddings import retrieve
-                        client = OpenAI(api_key=api_key)
+                        from src.qa import stream_answer
                         query_filters = {}
                         if selected_company != "All Issuers": query_filters["company"] = selected_company
                         if selected_asset != "All Asset Classes": query_filters["asset_type"] = selected_asset
                         if selected_year != "All Years": query_filters["year"] = selected_year
-                        chunks = retrieve(q, top_k=5, client=client, filters=query_filters)
+                        # The search runs here; the answer is written when result["answer"] is read.
+                        result = stream_answer(q, filters=query_filters)
+                        chunks = result["sources"]
                         prog.markdown("""
                         <div class="ai-progress-wrap">
                           <div class="ai-prog-step done"><div class="ai-prog-icon">✓</div>Embedding your question</div>
@@ -519,7 +519,7 @@ elif page == "AI Assistant":
                           <div class="ai-prog-step active"><div class="ai-prog-icon">↻</div>Generating cited answer…</div>
                         </div>
                         """, unsafe_allow_html=True)
-                        answer = answer_question(q, top_k=5, model="gpt-6-luna", client=client, retrieved=chunks)
+                        answer = "".join(result["answer"])
                         prog.empty()
                         st.session_state["last_answer"] = answer
                         st.session_state["last_chunks"] = chunks
@@ -573,16 +573,13 @@ elif page == "AI Assistant":
                 if api_key and (ROOT / "data" / "embeddings" / "vectors.npy").exists():
                     with st.spinner("Retrieving evidence…"):
                         try:
-                            from openai import OpenAI
-                            from answer_questions import answer_question
-                            from search_embeddings import retrieve
-                            client = OpenAI(api_key=api_key)
+                            from src.qa import answer_question
                             query_filters = {}
                             if selected_company != "All Issuers": query_filters["company"] = selected_company
                             if selected_asset != "All Asset Classes": query_filters["asset_type"] = selected_asset
                             if selected_year != "All Years": query_filters["year"] = selected_year
-                            chunks = retrieve(followup, top_k=5, client=client, filters=query_filters)
-                            answer = answer_question(followup, top_k=5, model="gpt-6-luna", client=client, retrieved=chunks)
+                            result = answer_question(followup, filters=query_filters)
+                            chunks, answer = result["sources"], result["answer"]
                             st.session_state["last_answer"] = answer
                             st.session_state["last_chunks"] = chunks
                             st.session_state["last_q"] = followup
