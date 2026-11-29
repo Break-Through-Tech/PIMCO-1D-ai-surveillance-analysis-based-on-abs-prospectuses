@@ -6,14 +6,28 @@ created. Run these commands from the repository root:
 
 C:\Users\Owner\PIMCO-1D-ai-surveillance-analysis-based-on-abs-prospectuses
 
+Before the first run, install the requirements again so you have the
+re-ranking package (fastembed):
+
+py -3 -m pip install -r requirements.txt
+
+The first question on each computer takes about 15 seconds longer while the
+re-ranking model (about 90 MB) downloads into data/models/. That folder is
+ignored by git, and later questions reuse the model.
+
 
 1. Ask a basic natural-language question
 ------------------------------------------
 
 py -3 notebooks/answer_questions.py --query "Which deals use physical custody?"
 
-The program embeds the question, retrieves the most similar filing chunks,
-and asks the LLM to answer using only those chunks.
+The program rewrites the question in prospectus wording (splitting it if it
+asks about several things), searches the filings by meaning and by keywords,
+reorders the best pages with a re-ranking model, and asks the LLM to answer
+using only those pages. Section 11 describes each step.
+
+The output starts with a "Searched with:" list showing the questions the
+search actually used.
 
 
 2. Ask about a specific topic
@@ -35,12 +49,14 @@ py -3 notebooks/answer_questions.py --query "What representations are made about
 3. Retrieve more or fewer evidence chunks
 ------------------------------------------
 
+The default is 10 chunks (each chunk is one page of a filing).
+
 py -3 notebooks/answer_questions.py --query "How is collateral custody handled?" --top-k 3
 
 Use a larger value when the question may require evidence from several parts of
 a filing:
 
-py -3 notebooks/answer_questions.py --query "Compare the servicing provisions across the retrieved deals." --top-k 10
+py -3 notebooks/answer_questions.py --query "Compare the servicing provisions across the retrieved deals." --top-k 15
 
 Use a smaller value for a focused question:
 
@@ -60,6 +76,9 @@ py -3 notebooks/answer_questions.py --query "Summarize the payment priorities." 
 To use the other approved model:
 
 py -3 notebooks/answer_questions.py --query "Summarize the payment priorities." --top-k 5 --model gpt-5.6-luna
+
+--model changes only the model that writes the answer. Rewriting the question
+before the search always uses gpt-6-luna.
 
 
 5. Questions that require citations
@@ -103,7 +122,9 @@ chunks. Increase --top-k if too few deals appear.
 8. Inspect retrieved evidence without asking the LLM to summarize
 ----------------------------------------------------------------
 
-This command performs semantic retrieval and prints the matching chunks:
+This command searches by meaning and by keywords, reorders the results with
+the re-ranking model, and prints the matching chunks. It searches with your
+question exactly as typed (it does not rewrite it):
 
 py -3 notebooks/search_embeddings.py --query "How are collections held before distribution?" --top-k 5
 
@@ -131,18 +152,48 @@ Example:
 py -3 notebooks/answer_questions.py --query "What happens if the servicer is terminated? Summarize the steps, cite each claim, and say when the retrieved evidence is insufficient." --top-k 8
 
 
-10. What the command does
+10. Switch steps off for testing
+---------------------------------
+
+Rewriting and re-ranking are both on by default. To see how the answer
+changes without them, switch either one off:
+
+py -3 notebooks/answer_questions.py --query "How are documents custodied?" --no-rewrite
+
+py -3 notebooks/answer_questions.py --query "How are documents custodied?" --no-rerank
+
+py -3 notebooks/answer_questions.py --query "How are documents custodied?" --no-rewrite --no-rerank
+
+search_embeddings.py also accepts --no-rerank.
+
+In our tests on AmeriCredit 2024-1, having both on gave the best answers to
+complex questions, with no loss on simple Yes/No questions. It costs about
+4 extra seconds per answer.
+
+
+11. What the command does
 --------------------------
 
 answer_questions.py follows this sequence:
 
   Your question
-      -> question embedding
-      -> cosine-similarity search over chunk vectors
-      -> top-k evidence chunks
-      -> LLM prompt containing only those chunks
+      -> rewriting: an LLM call rephrases it in prospectus wording and, if it
+         asks about several separate things, splits it into up to 3 parts
+      -> search: the original question and each part are searched by meaning
+         (embeddings) and by keywords (exact words and numbers), and the two
+         rankings are combined
+      -> re-ranking: a local model reads each question with its best pages
+         and reorders them, blended with the search order
+      -> combining: each part's best page is guaranteed a place, the rest go
+         to the pages ranked highest across all searches, without duplicates
+      -> top-k evidence chunks (10 by default)
+      -> LLM prompt containing your original question and only those chunks
       -> cited answer
 
 The LLM is not given the entire prospectus corpus. It answers from the
 retrieved evidence and should say when that evidence does not support a
-definite answer.
+definite answer. The rewritten questions are used only for the search; the
+LLM always answers the question you asked.
+
+Not supported yet: follow-up questions that depend on an earlier question
+(for example "Is that capped?"). Ask each question in full.
