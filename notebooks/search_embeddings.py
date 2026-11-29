@@ -12,7 +12,11 @@ import sys
 from pathlib import Path
 
 
+from dotenv import load_dotenv
+
+
 ROOT = Path(__file__).parent.parent
+load_dotenv(ROOT / ".env")  # OPENAI_API_KEY, if it is kept in .env
 sys.path.insert(0, str(ROOT))
 from src.qa.search import DEFAULT_TOP_K, QAError, retrieve
 
