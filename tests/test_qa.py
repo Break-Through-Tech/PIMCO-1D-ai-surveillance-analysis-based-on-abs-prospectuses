@@ -24,7 +24,7 @@ import openai
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.qa import answer, search
+from src.qa import answer, rewrite, search
 from src.qa.answer import answer_question, stream_answer
 from src.qa.search import QAError
 
@@ -91,15 +91,24 @@ class FakeEmbeddings:
 
 class FakeCompletions:
     """Answers with `pieces` joined (or streamed one by one). `error` is raised
-    on the call; `error_after` is raised while streaming, after the first piece."""
+    on the call; `error_after` is raised while streaming, after the first piece.
+    A question-rewriting call gets `rewrite_reply` instead (raised if it is an
+    exception) and is recorded in rewrite_calls, not calls."""
 
-    def __init__(self, pieces, error=None, error_after=None):
+    def __init__(self, pieces, error=None, error_after=None, rewrite_reply='{"questions": []}'):
         self.pieces = pieces
         self.error = error
         self.error_after = error_after
+        self.rewrite_reply = rewrite_reply
         self.calls = []
+        self.rewrite_calls = []
 
     def create(self, model, messages, stream=False):
+        if messages[0]["content"] == rewrite.REWRITE_INSTRUCTIONS:
+            self.rewrite_calls.append({"model": model, "messages": messages})
+            if isinstance(self.rewrite_reply, Exception):
+                raise self.rewrite_reply
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.rewrite_reply))])
         self.calls.append({"model": model, "messages": messages, "stream": stream})
         if self.error:
             raise self.error
@@ -117,9 +126,11 @@ class FakeCompletions:
 
 class FakeClient:
     def __init__(self, vector=QUERY_VECTOR, error=None, pieces=("Toyota uses ", "a reserve account ", "[Source 1]."),
-                 chat_error=None, chat_error_after=None):
+                 chat_error=None, chat_error_after=None, rewrite_reply='{"questions": []}'):
         self.embeddings = FakeEmbeddings(vector, error)
-        self.chat = SimpleNamespace(completions=FakeCompletions(list(pieces), chat_error, chat_error_after))
+        self.chat = SimpleNamespace(
+            completions=FakeCompletions(list(pieces), chat_error, chat_error_after, rewrite_reply)
+        )
 
 
 class SearchTests(unittest.TestCase):
@@ -466,6 +477,132 @@ class RerankerLoadTests(unittest.TestCase):
                 search.get_reranker()
 
 
+class RewriteReplyTests(unittest.TestCase):
+    def test_reads_the_questions(self):
+        self.assertEqual(rewrite._parse('{"questions": ["A?", "B?"]}'), ["A?", "B?"])
+
+    def test_allows_text_around_the_json(self):
+        self.assertEqual(rewrite._parse('Here you go:\n```json\n{"questions": ["A?"]}\n```'), ["A?"])
+
+    def test_keeps_at_most_three(self):
+        self.assertEqual(rewrite._parse('{"questions": ["A?", "B?", "C?", "D?"]}'), ["A?", "B?", "C?"])
+
+    def test_drops_blanks_and_tidies_spaces(self):
+        self.assertEqual(rewrite._parse('{"questions": ["  A    question? ", "", 5]}'), ["A question?"])
+
+    def test_unreadable_replies_give_nothing(self):
+        for reply in ["", "no json here", '{"questions": "A?"}', "{not json}", '["A?"]', None]:
+            with self.subTest(reply=reply):
+                self.assertEqual(rewrite._parse(reply), [])
+
+    def test_sends_the_question_to_the_rewrite_model(self):
+        client = FakeClient(rewrite_reply='{"questions": ["A?"]}')
+        self.assertEqual(rewrite.rewrite_question("Original?", client), ["A?"])
+        call = client.chat.completions.rewrite_calls[0]
+        self.assertEqual(call["model"], rewrite.REWRITE_MODEL)
+        self.assertEqual(call["messages"][-1]["content"], "Question: Original?")
+
+    def test_failed_call_gives_nothing(self):
+        client = FakeClient(rewrite_reply=openai_failure(openai.APIConnectionError, "down"))
+        self.assertEqual(rewrite.rewrite_question("Original?", client), [])
+
+
+def chunks(*ids):
+    return [{"chunk_id": chunk_id} for chunk_id in ids]
+
+
+class CombineTests(unittest.TestCase):
+    def ids(self, rankings, top_k):
+        return [r["chunk_id"] for r in search.combine_rankings(rankings, top_k)]
+
+    def test_each_part_gets_its_best_chunk_in(self):
+        # p3 is only the third part's top chunk, so it would lose on points alone.
+        original = chunks("a", "b", "c", "d")
+        rankings = [original, chunks("a", "b", "c"), chunks("b", "a", "d"), chunks("p3")]
+        self.assertIn("p3", self.ids(rankings, top_k=3))
+
+    def test_found_by_several_searches_ranks_higher(self):
+        rankings = [chunks("a", "b", "c"), chunks("c", "x"), chunks("c", "y")]
+        self.assertEqual(self.ids(rankings, top_k=5)[0], "c")
+
+    def test_each_chunk_appears_once(self):
+        ids = self.ids([chunks("a", "b"), chunks("b", "a"), chunks("a", "b")], top_k=5)
+        self.assertEqual(sorted(ids), ["a", "b"])
+
+    def test_part_takes_its_next_best_when_its_best_is_already_in(self):
+        rankings = [chunks("a", "b", "c", "d"), chunks("z", "a"), chunks("z", "y")]
+        self.assertTrue({"z", "y"} <= set(self.ids(rankings, top_k=2)))
+
+    def test_never_more_than_top_k(self):
+        rankings = [chunks("a", "b", "c")] + [chunks(f"p{n}") for n in range(5)]
+        self.assertEqual(len(self.ids(rankings, top_k=3)), 3)
+
+    def test_keeps_the_scores_from_the_first_search(self):
+        rankings = [[{"chunk_id": "a", "similarity": 0.9}], [{"chunk_id": "a", "similarity": 0.1}]]
+        self.assertEqual(search.combine_rankings(rankings, top_k=1)[0]["similarity"], 0.9)
+
+
+class RewriteSearchTests(unittest.TestCase):
+    """Keyword search over a tiny index where each part finds a different page."""
+
+    TEXTS = {
+        "w1": "The publicly offered notes are issued in minimum denominations of $1,000.",
+        "b1": "The reserve account balance is $1,316,861,669.06 at the cutoff date.",
+    }
+    QUESTION = "What are the denominations and the reserve balance?"
+    PARTS = '{"questions": ["In what minimum denominations are the notes issued?", "What is the reserve account balance?"]}'
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        write_index(self.folder, texts=self.TEXTS)
+        patcher = mock.patch.object(search, "EMBEDDINGS_DIR", self.folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ask(self, function=answer_question, **kwargs):
+        kwargs.setdefault("client", FakeClient(rewrite_reply=self.PARTS))
+        result = function(self.QUESTION, top_k=2, method="keyword", **kwargs)
+        if function is stream_answer:
+            list(result["answer"])
+        return result
+
+    def test_off_by_default(self):
+        client = FakeClient(rewrite_reply=self.PARTS)
+        result = self.ask(client=client)
+        self.assertEqual(result["search_questions"], [self.QUESTION])
+        self.assertEqual(client.chat.completions.rewrite_calls, [])
+
+    def test_searches_with_the_original_and_the_parts(self):
+        for function in (answer_question, stream_answer):
+            with self.subTest(function=function.__name__):
+                result = self.ask(function, rewrite=True)
+                self.assertEqual(result["search_questions"], [
+                    self.QUESTION,
+                    "In what minimum denominations are the notes issued?",
+                    "What is the reserve account balance?",
+                ])
+                self.assertEqual({s["chunk_id"] for s in result["sources"]}, {"w1", "b1"})
+
+    def test_answer_model_still_gets_the_original_question(self):
+        client = FakeClient(rewrite_reply=self.PARTS)
+        self.ask(client=client, rewrite=True)
+        prompt = client.chat.completions.calls[-1]["messages"][-1]["content"]
+        self.assertIn(f"User question:\n{self.QUESTION}\n", prompt)
+        self.assertNotIn("minimum denominations are the notes issued", prompt)
+
+    def test_a_part_repeating_the_question_is_dropped(self):
+        reply = json.dumps({"questions": [" " + self.QUESTION.upper()]})
+        result = self.ask(client=FakeClient(rewrite_reply=reply), rewrite=True)
+        self.assertEqual(result["search_questions"], [self.QUESTION])
+
+    def test_failed_rewrite_falls_back_to_the_original(self):
+        for reply in ["not json", openai_failure(openai.APIConnectionError, "down")]:
+            with self.subTest(reply=type(reply).__name__):
+                result = self.ask(client=FakeClient(rewrite_reply=reply), rewrite=True)
+                self.assertEqual(result["search_questions"], [self.QUESTION])
+                self.assertTrue(result["answer"])
+
+
 SOURCE_FIELDS = {
     "number", "deal_name", "company", "asset_type", "filing_date", "filing", "page",
     "page_label", "section", "chunk_id", "similarity", "rerank_score", "snippet", "text",
@@ -487,9 +624,10 @@ class AnswerTestCase(unittest.TestCase):
 
 
 class AnswerTests(AnswerTestCase):
-    def test_returns_answer_and_sources_only(self):
+    def test_returns_answer_sources_and_search_questions_only(self):
         result = answer_question("How are reserve accounts funded?", top_k=3, client=self.client)
-        self.assertEqual(set(result), {"answer", "sources"})
+        self.assertEqual(set(result), {"answer", "sources", "search_questions"})
+        self.assertEqual(result["search_questions"], ["How are reserve accounts funded?"])
         self.assertEqual(result["answer"], "Toyota uses a reserve account [Source 1].")
 
     def test_sources_follow_the_contract(self):
@@ -531,7 +669,7 @@ class AnswerTests(AnswerTestCase):
 
     def test_no_match_answers_without_calling_openai(self):
         result = answer_question("q", filters={"company": ["NOT_A_COMPANY"]}, client=self.client)
-        self.assertEqual(result, {"answer": answer.NO_MATCH_ANSWER, "sources": []})
+        self.assertEqual(result, {"answer": answer.NO_MATCH_ANSWER, "sources": [], "search_questions": ["q"]})
         self.assertEqual(self.client.embeddings.calls, [])
         self.assertEqual(self.client.chat.completions.calls, [])
 
@@ -562,7 +700,7 @@ class AnswerTests(AnswerTestCase):
 class StreamTests(AnswerTestCase):
     def test_sources_are_ready_before_any_text(self):
         result = stream_answer("q", top_k=3, client=self.client)
-        self.assertEqual(set(result), {"answer", "sources"})
+        self.assertEqual(set(result), {"answer", "sources", "search_questions"})
         self.assertEqual([s["chunk_id"] for s in result["sources"]], ["t1", "x1", "f1"])
         self.assertEqual(self.client.chat.completions.calls, [])  # nothing requested yet
         self.assertEqual(list(result["answer"]), ["Toyota uses ", "a reserve account ", "[Source 1]."])
@@ -609,11 +747,11 @@ class InstructionTests(AnswerTestCase):
         for function in (answer_question, stream_answer):
             with self.subTest(function=function.__name__):
                 client = FakeClient()
-                with mock.patch.object(answer, "retrieve", wraps=search.retrieve) as spy:
+                with mock.patch.object(answer, "retrieve_many", wraps=search.retrieve_many) as spy:
                     result = function(self.QUESTION, instructions=self.INSTRUCTIONS, client=client)
                     if function is stream_answer:
                         list(result["answer"])
-                self.assertEqual(spy.call_args.args[0], self.QUESTION)  # both searches get the question only
+                self.assertEqual(spy.call_args.args[0], [self.QUESTION])  # both searches get the question only
                 self.assertEqual(client.embeddings.calls[0][1], [self.QUESTION])
                 prompt = client.chat.completions.calls[-1]["messages"][-1]["content"]
                 self.assertIn(f"User question:\n{self.QUESTION}\n\nInstructions for this answer:\n{self.INSTRUCTIONS}",

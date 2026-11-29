@@ -320,3 +320,51 @@ def retrieve(
     if rerank:
         results = _rerank(query, results, get_reranker())
     return results[:top_k]
+
+
+def combine_rankings(rankings: list[list[dict]], top_k: int) -> list[dict]:
+    """Merge several searches' results (each best first) into top_k chunks.
+
+    rankings[0] is the original question's search; the rest are its parts.
+    Each part's best chunk gets a guaranteed place, so no part is squeezed
+    out; the remaining places go to the chunks with the most points, where a
+    chunk ranked r in a search earns 1 / (RRF_K + r) and its points from all
+    searches are added. Each chunk appears once, with the scores from the
+    first search that found it.
+    """
+    points, first_seen = {}, {}
+    for ranking in rankings:
+        for rank, record in enumerate(ranking, start=1):
+            key = record["chunk_id"]
+            points[key] = points.get(key, 0.0) + 1 / (RRF_K + rank)
+            first_seen.setdefault(key, record)
+    chosen = []
+    for ranking in rankings[1:]:
+        best = next((r["chunk_id"] for r in ranking if r["chunk_id"] not in chosen), None)
+        if best is not None and len(chosen) < top_k:
+            chosen.append(best)
+    rest = sorted((k for k in points if k not in chosen), key=lambda k: -points[k])  # ties keep first-found order
+    chosen += rest[: top_k - len(chosen)]
+    chosen.sort(key=lambda k: -points[k])  # present best first
+    return [first_seen[k] for k in chosen]
+
+
+def retrieve_many(
+    queries: list[str],
+    *,
+    top_k: int = DEFAULT_TOP_K,
+    filters: dict | None = None,
+    method: str = "hybrid",
+    rerank: bool = True,
+    client: OpenAI | None = None,
+) -> list[dict]:
+    """Search with each query (the original question first, then its parts)
+    and combine the results with combine_rankings(). One query is the same
+    as retrieve()."""
+    rankings = [
+        retrieve(query, top_k=top_k, filters=filters, method=method, rerank=rerank, client=client)
+        for query in queries
+    ]
+    if len(rankings) == 1:
+        return rankings[0]
+    return combine_rankings(rankings, top_k)

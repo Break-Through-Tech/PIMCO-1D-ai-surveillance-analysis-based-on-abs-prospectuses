@@ -40,15 +40,26 @@ def main() -> None:
         "--no-rerank", dest="rerank", action="store_false",
         help="Skip reordering the results with the re-ranking model (for testing).",
     )
+    parser.add_argument(
+        "--rewrite", action="store_true",
+        help="Rewrite the question in prospectus wording (and split it if it has several parts) before searching.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Completion model name.")
     args = parser.parse_args()
     if args.top_k < 1:
         parser.error("--top-k must be positive")
 
     try:
-        result = answer_question(args.query, top_k=args.top_k, rerank=args.rerank, model=args.model)
+        result = answer_question(
+            args.query, top_k=args.top_k, rerank=args.rerank, rewrite=args.rewrite, model=args.model
+        )
     except QAError as error:
         raise SystemExit(str(error))
+    if args.rewrite:
+        print("Searched with:")
+        for question in result["search_questions"]:
+            print(f"  - {question}")
+        print()
     print(result["answer"])
     if result["sources"]:
         print("\nSources:")

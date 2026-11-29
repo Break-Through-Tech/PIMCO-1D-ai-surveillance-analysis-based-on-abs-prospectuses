@@ -14,7 +14,8 @@ from collections.abc import Iterator
 import openai
 from openai import OpenAI
 
-from src.qa.search import DEFAULT_TOP_K, QAError, openai_client, openai_error, retrieve
+from src.qa.rewrite import REWRITE_MODEL, rewrite_question
+from src.qa.search import DEFAULT_TOP_K, QAError, openai_client, openai_error, retrieve_many
 
 
 DEFAULT_MODEL = "gpt-6-luna"
@@ -132,16 +133,26 @@ def _messages(question: str, sources: list[dict], instructions: str | None) -> l
     ]
 
 
+def search_questions(question: str, rewrite: bool, client: OpenAI | None) -> list[str]:
+    """The questions to search with: the original, plus its rewritten parts
+    when rewrite is on (duplicates of the original are dropped)."""
+    if not rewrite:
+        return [question]
+    parts = rewrite_question(question, client or openai_client(), REWRITE_MODEL)
+    same = " ".join(question.split()).lower()
+    return [question] + [part for part in parts if part.lower() != same]
+
+
 def _find_sources(
-    question: str,
+    queries: list[str],
     top_k: int,
     filters: dict | None,
     method: str,
     rerank: bool,
     client: OpenAI | None,
 ) -> list[dict]:
-    records = retrieve(
-        question, top_k=top_k, filters=filters, method=method, rerank=rerank, client=client
+    records = retrieve_many(
+        queries, top_k=top_k, filters=filters, method=method, rerank=rerank, client=client
     )
     return [to_source(number, record) for number, record in enumerate(records, start=1)]
 
@@ -153,22 +164,30 @@ def answer_question(
     filters: dict | None = None,
     method: str = "hybrid",
     rerank: bool = True,
+    rewrite: bool = False,
     instructions: str | None = None,
     model: str = DEFAULT_MODEL,
     client: OpenAI | None = None,
 ) -> dict:
-    """Return {"answer": text, "sources": [...]} with the complete answer.
+    """Return {"answer": text, "sources": [...], "search_questions": [...]}
+    with the complete answer.
 
     method is the search method (see search.retrieve); leave it as "hybrid"
     except when testing. rerank (on by default) reorders the passages with
     the re-ranking model (see search.retrieve); False is for testing.
+    rewrite=True (off by default while it is tested) has a model rewrite the
+    question in prospectus wording, splitting it into up to three parts
+    when it asks about separate things; the search uses the original plus
+    the parts, and the answer still uses the original. "search_questions"
+    lists the questions searched, for testing and logs.
     instructions, e.g. "Start your answer with Yes or No.", go to the model
     only; the search uses the question alone. Raises QAError with a
     plain-language message when something goes wrong.
     """
-    sources = _find_sources(question, top_k, filters, method, rerank, client)
+    queries = search_questions(question, rewrite, client)
+    sources = _find_sources(queries, top_k, filters, method, rerank, client)
     if not sources:
-        return {"answer": NO_MATCH_ANSWER, "sources": []}
+        return {"answer": NO_MATCH_ANSWER, "sources": [], "search_questions": queries}
 
     client = client or openai_client()
     try:
@@ -179,7 +198,7 @@ def answer_question(
     answer = response.choices[0].message.content
     if not answer or not answer.strip():
         raise QAError(EMPTY_ANSWER_MESSAGE)
-    return {"answer": normalize_citations(answer.strip()), "sources": sources}
+    return {"answer": normalize_citations(answer.strip()), "sources": sources, "search_questions": queries}
 
 
 def _held_back(text: str) -> int:
@@ -220,21 +239,24 @@ def stream_answer(
     filters: dict | None = None,
     method: str = "hybrid",
     rerank: bool = True,
+    rewrite: bool = False,
     instructions: str | None = None,
     model: str = DEFAULT_MODEL,
     client: OpenAI | None = None,
 ) -> dict:
-    """Return {"answer": iterator of text pieces, "sources": [...]}.
+    """Return {"answer": iterator of text pieces, "sources": [...],
+    "search_questions": [...]}.
 
     The search runs straight away, so sources are ready before any text
     arrives. The answer is requested when the iterator is first read, so a
-    QAError can also be raised while reading it. method, rerank and instructions work
-    as in answer_question().
+    QAError can also be raised while reading it. method, rerank, rewrite and
+    instructions work as in answer_question().
     """
-    sources = _find_sources(question, top_k, filters, method, rerank, client)
+    queries = search_questions(question, rewrite, client)
+    sources = _find_sources(queries, top_k, filters, method, rerank, client)
     if not sources:
-        return {"answer": iter([NO_MATCH_ANSWER]), "sources": []}
+        return {"answer": iter([NO_MATCH_ANSWER]), "sources": [], "search_questions": queries}
 
     client = client or openai_client()
     messages = _messages(question, sources, instructions)
-    return {"answer": _stream_pieces(client, model, messages), "sources": sources}
+    return {"answer": _stream_pieces(client, model, messages), "sources": sources, "search_questions": queries}
