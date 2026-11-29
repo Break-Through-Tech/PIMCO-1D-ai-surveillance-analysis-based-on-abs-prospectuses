@@ -566,9 +566,15 @@ class RewriteSearchTests(unittest.TestCase):
             list(result["answer"])
         return result
 
-    def test_off_by_default(self):
+    def test_on_by_default(self):
         client = FakeClient(rewrite_reply=self.PARTS)
         result = self.ask(client=client)
+        self.assertEqual(len(result["search_questions"]), 3)
+        self.assertEqual(len(client.chat.completions.rewrite_calls), 1)
+
+    def test_can_be_turned_off(self):
+        client = FakeClient(rewrite_reply=self.PARTS)
+        result = self.ask(client=client, rewrite=False)
         self.assertEqual(result["search_questions"], [self.QUESTION])
         self.assertEqual(client.chat.completions.rewrite_calls, [])
 

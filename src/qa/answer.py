@@ -164,7 +164,7 @@ def answer_question(
     filters: dict | None = None,
     method: str = "hybrid",
     rerank: bool = True,
-    rewrite: bool = False,
+    rewrite: bool = True,
     instructions: str | None = None,
     model: str = DEFAULT_MODEL,
     client: OpenAI | None = None,
@@ -175,11 +175,11 @@ def answer_question(
     method is the search method (see search.retrieve); leave it as "hybrid"
     except when testing. rerank (on by default) reorders the passages with
     the re-ranking model (see search.retrieve); False is for testing.
-    rewrite=True (off by default while it is tested) has a model rewrite the
-    question in prospectus wording, splitting it into up to three parts
-    when it asks about separate things; the search uses the original plus
-    the parts, and the answer still uses the original. "search_questions"
-    lists the questions searched, for testing and logs.
+    rewrite (on by default) has a model rewrite the question in prospectus
+    wording, splitting it into up to three parts when it asks about separate
+    things; the search uses the original plus the parts, and the answer
+    still uses the original. False is for testing. "search_questions" lists
+    the questions searched, for testing and logs.
     instructions, e.g. "Start your answer with Yes or No.", go to the model
     only; the search uses the question alone. Raises QAError with a
     plain-language message when something goes wrong.
@@ -239,7 +239,7 @@ def stream_answer(
     filters: dict | None = None,
     method: str = "hybrid",
     rerank: bool = True,
-    rewrite: bool = False,
+    rewrite: bool = True,
     instructions: str | None = None,
     model: str = DEFAULT_MODEL,
     client: OpenAI | None = None,

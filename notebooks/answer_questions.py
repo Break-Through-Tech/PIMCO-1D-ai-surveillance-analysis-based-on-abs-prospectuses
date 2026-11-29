@@ -41,8 +41,8 @@ def main() -> None:
         help="Skip reordering the results with the re-ranking model (for testing).",
     )
     parser.add_argument(
-        "--rewrite", action="store_true",
-        help="Rewrite the question in prospectus wording (and split it if it has several parts) before searching.",
+        "--no-rewrite", dest="rewrite", action="store_false",
+        help="Search with the question as asked, without rewriting or splitting it (for testing).",
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Completion model name.")
     args = parser.parse_args()
